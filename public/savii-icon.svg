@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="savii-badge-grad" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#318CF7" />
+      <stop offset="100%" stop-color="#1A5CFC" />
+    </linearGradient>
+    <radialGradient id="savii-inner-shade" cx="50%" cy="88%" r="72%">
+      <stop offset="0%" stop-color="#142CA0" stop-opacity="0.22" />
+      <stop offset="65%" stop-color="#142CA0" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <circle cx="64" cy="64" r="60" fill="url(#savii-badge-grad)" />
+  <circle cx="64" cy="64" r="60" fill="url(#savii-inner-shade)" />
+  <circle cx="64" cy="64" r="59" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="2" />
+  <circle cx="64" cy="64" r="40" fill="#FFFFFF" fill-opacity="0.34" />
+  <circle cx="64" cy="64" r="27" fill="#FFFFFF" fill-opacity="0.66" />
+  <circle cx="64" cy="64" r="14.5" fill="#FFFFFF" />
+</svg>

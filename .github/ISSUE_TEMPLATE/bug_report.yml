@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a broken extraction, UI issue, or bug in savii
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform / Source type
+      placeholder: e.g. Direct MP4, YouTube, Instagram, X, Pinterest, Open webpage
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Please avoid sharing private links or personal data.
+      placeholder: |
+        1. Paste a public link...
+        2. Click Save Media...
+        3. See error...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Browser / Device / Deployment
+      placeholder: e.g. Chrome 131 on desktop, Safari on iOS, Vercel, local Node
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or screenshots (optional)
+      render: text

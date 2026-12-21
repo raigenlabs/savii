@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a new source, format, or UX improvement for savii
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature summary
+      description: What would you like savii to support or improve?
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why is this valuable?
+      description: Explain the use case or problem this solves.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional context (optional)
+      description: Share examples, references, or implementation ideas.
