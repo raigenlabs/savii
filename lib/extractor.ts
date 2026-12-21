@@ -2869,31 +2869,52 @@ function labelTwitterVideoQuality(width?: number, height?: number, isGif?: boole
   return 'HD';
 }
 
+function isH264TwimgVariant(url: string, codec?: string): boolean {
+  const c = (codec || '').toLowerCase();
+  if (c.includes('avc') || c.includes('h264')) return true;
+  if (c.includes('av01') || c.includes('av1') || c.includes('hvc1') || c.includes('hev1') || c.includes('vp9')) {
+    return false;
+  }
+  const lower = url.toLowerCase();
+  if (lower.includes('/vid/av01/') || lower.includes('/vid/hvc1/') || lower.includes('/vid/hev1/')) {
+    return false;
+  }
+  return true;
+}
+
 function buildTwitterVideoVariants(
-  rawCandidates: Array<{ url: string; width?: number; height?: number; bitrate?: number; contentType?: string }>,
+  rawCandidates: Array<{ url: string; width?: number; height?: number; bitrate?: number; contentType?: string; codec?: string }>,
   prefix: string,
   isGif: boolean,
   thumbnailUrl?: string
 ): MediaVariant[] {
-  const deduped = new Map<string, { url: string; width?: number; height?: number; bitrate: number; isHls: boolean }>();
+  const deduped = new Map<
+    string,
+    { url: string; width?: number; height?: number; bitrate: number; isHls: boolean; isH264: boolean }
+  >();
 
   for (const c of rawCandidates) {
     if (!c.url) continue;
     const clean = c.url.trim();
-    const isHls = clean.split('?')[0].toLowerCase().endsWith('.m3u8') || /mpegurl/i.test(c.contentType || '');
-    const isMp4 = clean.split('?')[0].toLowerCase().endsWith('.mp4') || /video\/mp4/i.test(c.contentType || '');
+    const pathLower = clean.split('?')[0].toLowerCase();
+    const ctLower = (c.contentType || '').toLowerCase();
+    const isHls = pathLower.endsWith('.m3u8') || ctLower.includes('mpegurl') || ctLower.includes('hls');
+    const isMp4 = pathLower.endsWith('.mp4') || ctLower.includes('video/mp4');
     if (!isMp4 && !isHls) continue;
 
     const dims = c.width && c.height ? { width: c.width, height: c.height } : parseDimensionsFromTwimgUrl(clean);
     const bitrate = c.bitrate ?? 0;
+    const isH264 = !isHls && isH264TwimgVariant(clean, c.codec);
     const existing = deduped.get(clean);
     if (!existing || bitrate > existing.bitrate) {
-      deduped.set(clean, { url: clean, width: dims.width, height: dims.height, bitrate, isHls });
+      deduped.set(clean, { url: clean, width: dims.width, height: dims.height, bitrate, isHls, isH264 });
     }
   }
 
   const sorted = Array.from(deduped.values()).sort((a, b) => {
     if (a.isHls !== b.isHls) return a.isHls ? 1 : -1;
+    // Prefer universal H.264/AVC MP4s so downloads play and stream reliably everywhere
+    if (a.isH264 !== b.isH264) return a.isH264 ? -1 : 1;
     const areaA = (a.width ?? 0) * (a.height ?? 0);
     const areaB = (b.width ?? 0) * (b.height ?? 0);
     if (areaB !== areaA) return areaB - areaA;
@@ -2960,36 +2981,82 @@ function buildTwitterVideoVariants(
 }
 
 async function probeTwitterMp4Sizes(items: MediaItem[]): Promise<void> {
-  const candidates: MediaVariant[] = [];
+  const candidates: Array<{ item: MediaItem; variant: MediaVariant }> = [];
   for (const item of items) {
     for (const v of item.variants) {
       if (v.kind === 'video' && v.format === 'mp4' && !v.sizeBytes) {
-        candidates.push(v);
-        if (candidates.length >= 4) break;
+        candidates.push({ item, variant: v });
+        if (candidates.length >= 6) break;
       }
     }
-    if (candidates.length >= 4) break;
+    if (candidates.length >= 6) break;
   }
 
+  const deadUrls = new Set<string>();
+
   await Promise.all(
-    candidates.map(async (v) => {
+    candidates.map(async ({ variant: v }) => {
       try {
-        const { response } = await safeFetch(v.url, {
+        let { response } = await safeFetch(v.url, {
           method: 'HEAD',
           headers: { Referer: 'https://x.com/' },
           timeoutMs: 3500,
         });
-        if (!response.ok) return;
+        if (response.status === 404 || response.status === 410) {
+          deadUrls.add(v.url);
+          return;
+        }
+        if (!response.ok || !response.headers.get('content-length')) {
+          // Some twimg edge nodes reject HEAD or omit length unless given a byte range
+          const ranged = await safeFetch(v.url, {
+            method: 'GET',
+            headers: { Referer: 'https://x.com/', Range: 'bytes=0-0' },
+            timeoutMs: 3500,
+          });
+          response = ranged.response;
+          try {
+            await response.body?.cancel();
+          } catch {
+            // Ignore cancel failure
+          }
+          if (response.status === 404 || response.status === 410) {
+            deadUrls.add(v.url);
+            return;
+          }
+        }
+        const contentRange = response.headers.get('content-range');
+        if (contentRange) {
+          const match = contentRange.match(/\/(\d+)$/);
+          if (match) {
+            const parsed = Number.parseInt(match[1], 10);
+            if (Number.isFinite(parsed) && parsed > 0) {
+              v.sizeBytes = parsed;
+              return;
+            }
+          }
+        }
         const len = response.headers.get('content-length');
-        if (len) {
+        if (len && response.status === 200) {
           const parsed = Number.parseInt(len, 10);
           if (Number.isFinite(parsed) && parsed > 0) v.sizeBytes = parsed;
         }
       } catch {
-        // Ignore HEAD failure
+        // Keep variant on transient probe errors
       }
     })
   );
+
+  if (deadUrls.size > 0) {
+    for (const item of items) {
+      const alive = item.variants.filter((v) => !deadUrls.has(v.url));
+      if (alive.length > 0) {
+        item.variants = alive;
+        if (deadUrls.has(item.previewUrl)) {
+          item.previewUrl = alive[0].url;
+        }
+      }
+    }
+  }
 }
 
 function formatTweetTitle(text: string | undefined, author: string | undefined): string {
@@ -3021,7 +3088,7 @@ async function extractTwitterFromFxTwitter(
       height?: number;
       duration?: number;
       type?: string;
-      formats?: Array<{ url?: string; bitrate?: number; container?: string; width?: number; height?: number }>;
+      formats?: Array<{ url?: string; bitrate?: number; container?: string; codec?: string; width?: number; height?: number }>;
     };
     type FxMediaPhoto = { url?: string; width?: number; height?: number };
     type FxTweet = {
@@ -3069,16 +3136,23 @@ async function extractTwitterFromFxTwitter(
           if (!isGif && typeof m.duration === 'number' && m.duration > 0 && !durationSeconds) {
             durationSeconds = Math.round(m.duration);
           }
-          const rawVideos: Array<{ url: string; width?: number; height?: number; bitrate?: number; contentType?: string }> = [];
+          const rawVideos: Array<{ url: string; width?: number; height?: number; bitrate?: number; contentType?: string; codec?: string }> = [];
           if (Array.isArray(m.formats)) {
             for (const f of m.formats) {
               if (f.url) {
+                const container = String(f.container || '').toLowerCase();
                 rawVideos.push({
                   url: f.url,
                   width: f.width,
                   height: f.height,
                   bitrate: f.bitrate,
-                  contentType: f.container === 'm3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+                  codec: f.codec,
+                  contentType:
+                    container === 'm3u8' || container === 'hls'
+                      ? 'application/vnd.apple.mpegurl'
+                      : container === 'mp4'
+                        ? 'video/mp4'
+                        : undefined,
                 });
               }
             }
@@ -3127,9 +3201,24 @@ async function extractTwitterFromFxTwitter(
         if (!isGif && typeof v.duration === 'number' && v.duration > 0 && !durationSeconds) {
           durationSeconds = Math.round(v.duration);
         }
-        const rawVideos: Array<{ url: string; width?: number; height?: number; bitrate?: number; contentType?: string }> = [];
+        const rawVideos: Array<{ url: string; width?: number; height?: number; bitrate?: number; contentType?: string; codec?: string }> = [];
         for (const f of v.formats ?? []) {
-          if (f.url) rawVideos.push({ url: f.url, width: f.width, height: f.height, bitrate: f.bitrate });
+          if (f.url) {
+            const container = String(f.container || '').toLowerCase();
+            rawVideos.push({
+              url: f.url,
+              width: f.width,
+              height: f.height,
+              bitrate: f.bitrate,
+              codec: f.codec,
+              contentType:
+                container === 'm3u8' || container === 'hls'
+                  ? 'application/vnd.apple.mpegurl'
+                  : container === 'mp4'
+                    ? 'video/mp4'
+                    : undefined,
+            });
+          }
         }
         if (v.url) rawVideos.push({ url: v.url, width: v.width, height: v.height, bitrate: 1 });
         const variants = buildTwitterVideoVariants(rawVideos, `tw-vid-${idx}`, isGif, v.thumbnail_url);
@@ -3434,12 +3523,58 @@ async function extractTwitter(url: URL): Promise<ResolvedMedia | null> {
 
   const candidates = [fx, syn, vx].filter((r): r is ResolvedMedia => Boolean(r && r.items.length > 0));
   if (candidates.length > 0) {
+    const countMp4s = (r: ResolvedMedia) =>
+      r.items.reduce(
+        (sum, i) => sum + i.variants.filter((v) => v.kind === 'video' && v.format === 'mp4').length,
+        0
+      );
+
     candidates.sort((a, b) => {
+      const aMp4 = countMp4s(a);
+      const bMp4 = countMp4s(b);
+      if (bMp4 !== aMp4) return bMp4 - aMp4;
       const aVars = a.items.reduce((sum, i) => sum + i.variants.length, 0);
       const bVars = b.items.reduce((sum, i) => sum + i.variants.length, 0);
       return bVars - aVars;
     });
-    return candidates[0];
+
+    const primary = candidates[0];
+    // Merge unique direct MP4 variants from backup providers so every short/video tweet exposes reliable MP4s
+    for (let i = 0; i < primary.items.length; i++) {
+      const targetItem = primary.items[i];
+      if (targetItem.kind !== 'video') continue;
+      const seenUrls = new Set(targetItem.variants.map((v) => v.url));
+      for (const other of candidates.slice(1)) {
+        const matchItem = other.items[i];
+        if (!matchItem || matchItem.kind !== 'video') continue;
+        for (const v of matchItem.variants) {
+          if (v.kind === 'video' && v.format === 'mp4' && !seenUrls.has(v.url)) {
+            seenUrls.add(v.url);
+            targetItem.variants.push(v);
+          }
+        }
+      }
+      targetItem.variants.sort((a, b) => {
+        const rank = (v: MediaVariant) =>
+          v.kind === 'video' && v.format === 'mp4'
+            ? isH264TwimgVariant(v.url)
+              ? 0
+              : 1
+            : v.kind === 'video' && v.format === 'm3u8'
+              ? 2
+              : 3;
+        const rDiff = rank(a) - rank(b);
+        if (rDiff !== 0) return rDiff;
+        const areaDiff = (b.width ?? 0) * (b.height ?? 0) - (a.width ?? 0) * (a.height ?? 0);
+        if (areaDiff !== 0) return areaDiff;
+        return (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
+      });
+      if (targetItem.variants[0]) {
+        targetItem.previewUrl = targetItem.variants[0].url;
+      }
+    }
+
+    return primary;
   }
 
   return {

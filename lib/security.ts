@@ -142,6 +142,8 @@ export interface SafeFetchOptions {
   headers?: Record<string, string>;
   body?: string;
   timeoutMs?: number;
+  headerOnlyTimeout?: boolean;
+  signal?: AbortSignal;
   maxRedirects?: number;
 }
 
@@ -154,6 +156,7 @@ export async function safeFetch(
 ): Promise<{ response: Response; finalUrl: string }> {
   const maxRedirects = options.maxRedirects ?? 5;
   const timeoutMs = options.timeoutMs ?? 10000;
+  const headerOnlyTimeout = Boolean(options.headerOnlyTimeout);
 
   let currentUrl = (await assertSafePublicUrl(rawUrl)).toString();
 
@@ -164,15 +167,48 @@ export async function safeFetch(
       ...options.headers,
     };
 
-    const response = await fetch(currentUrl, {
-      method: hop === 0 ? options.method ?? 'GET' : 'GET',
-      headers,
-      body: hop === 0 ? options.body : undefined,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error('Upstream request timed out.'));
+    }, timeoutMs);
+
+    const onExternalAbort = () => {
+      controller.abort(options.signal?.reason ?? new Error('Request aborted.'));
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        clearTimeout(timer);
+        throw new Error('Request aborted.');
+      }
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(currentUrl, {
+        method: hop === 0 ? options.method ?? 'GET' : 'GET',
+        headers,
+        body: hop === 0 ? options.body : undefined,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+      throw err;
+    }
+
+    if (headerOnlyTimeout) {
+      clearTimeout(timer);
+    }
 
     if (response.status >= 300 && response.status < 400) {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
       const location = response.headers.get('location');
       if (!location) {
         return { response, finalUrl: currentUrl };
@@ -180,6 +216,13 @@ export async function safeFetch(
       const nextUrl = new URL(location, currentUrl).toString();
       currentUrl = (await assertSafePublicUrl(nextUrl)).toString();
       continue;
+    }
+
+    if (!headerOnlyTimeout && response.body) {
+      // Clear timer only if external signal wasn't used; otherwise timer acts as total cap
+      void options.signal;
+    } else if (options.signal) {
+      // Leave abort listener attached until caller finishes streaming or disconnects
     }
 
     return { response, finalUrl: currentUrl };

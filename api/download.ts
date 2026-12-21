@@ -101,20 +101,61 @@ export default async function handler(req: DownloadRequest, res: DownloadRespons
     return;
   }
 
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on('close', onClose);
+
   try {
+    const refererHeaders = inferRefererHeaders(targetUrl);
     const requestHeaders: Record<string, string> = {
-      ...inferRefererHeaders(targetUrl),
+      'Accept-Encoding': 'identity',
+      ...refererHeaders,
     };
     const rangeHeader = req.headers.range;
     if (inlinePreview && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
       requestHeaders.Range = rangeHeader;
     }
 
-    const { response } = await safeFetch(targetUrl, {
+    let { response } = await safeFetch(targetUrl, {
       method: 'GET',
       headers: requestHeaders,
-      timeoutMs: 25000,
+      timeoutMs: 12000,
+      headerOnlyTimeout: true,
+      signal: abortController.signal,
     });
+
+    // Some video.twimg.com edge nodes reject requests depending on Referer header
+    let isTwimg = false;
+    try {
+      isTwimg = new URL(targetUrl).hostname.toLowerCase().includes('twimg.com');
+    } catch {
+      isTwimg = false;
+    }
+    if (isTwimg && (response.status === 400 || response.status === 403) && refererHeaders.Referer) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Ignore cancel failure
+      }
+      const fallbackHeaders: Record<string, string> = {
+        'Accept-Encoding': 'identity',
+      };
+      if (inlinePreview && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+        fallbackHeaders.Range = rangeHeader;
+      }
+      const retry = await safeFetch(targetUrl, {
+        method: 'GET',
+        headers: fallbackHeaders,
+        timeoutMs: 12000,
+        headerOnlyTimeout: true,
+        signal: abortController.signal,
+      });
+      response = retry.response;
+    }
 
     if (!response.ok && response.status !== 206) {
       res.statusCode = 502;
@@ -131,9 +172,13 @@ export default async function handler(req: DownloadRequest, res: DownloadRespons
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', inlinePreview ? 'private, max-age=300' : 'no-store');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Content-Disposition'
+    );
 
     const contentLength = response.headers.get('content-length');
-    if (contentLength) {
+    if (contentLength && !response.headers.get('content-encoding')) {
       res.setHeader('Content-Length', contentLength);
     }
 
@@ -168,6 +213,9 @@ export default async function handler(req: DownloadRequest, res: DownloadRespons
       res.end();
       return;
     }
+    if (abortController.signal.aborted) {
+      return;
+    }
     if (err instanceof SecurityUrlError) {
       res.statusCode = err.code === 'NOT_FOUND' ? 404 : 400;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -177,5 +225,7 @@ export default async function handler(req: DownloadRequest, res: DownloadRespons
     res.statusCode = 502;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.end(JSON.stringify({ error: 'Unable to stream media from the source server.' }));
+  } finally {
+    res.off('close', onClose);
   }
 }

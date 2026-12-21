@@ -191,26 +191,33 @@ async function clientExtractTwitter(url: URL): Promise<ResolvedMedia | null> {
         const width = m.size?.width;
         const height = m.size?.height;
         const shortEdge = width && height ? Math.min(width, height) : 0;
+        const isHlsUrl = m.url.split('?')[0].toLowerCase().endsWith('.m3u8');
         const quality = isGif
           ? 'Animated GIF'
-          : shortEdge >= 1000
-            ? '1080p'
-            : shortEdge >= 700
-              ? '720p'
-              : shortEdge >= 500
-                ? '540p'
-                : shortEdge >= 440
-                  ? '480p'
-                  : shortEdge > 0
-                    ? `${shortEdge}p`
-                    : 'HD';
+          : isHlsUrl
+            ? 'HLS'
+            : shortEdge >= 1000
+              ? '1080p'
+              : shortEdge >= 700
+                ? '720p'
+                : shortEdge >= 500
+                  ? '540p'
+                  : shortEdge >= 440
+                    ? '480p'
+                    : shortEdge > 0
+                      ? `${shortEdge}p`
+                      : 'HD';
 
         const variants: MediaVariant[] = [
           {
             id: `client-tw-vid-${idx}`,
-            label: isGif ? 'Animated GIF (MP4)' : `${quality} MP4`,
+            label: isGif
+              ? 'Animated GIF (MP4)'
+              : isHlsUrl
+                ? 'HLS Stream M3U8'
+                : `${quality} MP4`,
             kind: 'video',
-            format: 'mp4',
+            format: isHlsUrl ? 'm3u8' : 'mp4',
             quality,
             width,
             height,
@@ -347,10 +354,40 @@ export async function clientFallbackExtract(rawUrl: string): Promise<ResolvedMed
   }
 }
 
+export interface DownloadProgress {
+  percent: number | null;
+  loadedBytes: number;
+}
+
+async function fetchWithHeaderTimeout(
+  url: string,
+  headerTimeoutMs: number,
+  init: RequestInit = {}
+): Promise<{ res: Response; controller: AbortController }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error('Connection timed out while preparing stream.'));
+  }, headerTimeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    clearTimeout(timer);
+    return { res, controller };
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+function isHtmlErrorResponse(res: Response, expectedFormat: string): boolean {
+  if (expectedFormat === 'html' || expectedFormat === 'svg') return false;
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('text/html');
+}
+
 export async function triggerOneClickDownload(
   variant: MediaVariant,
   title: string,
-  onProgress?: (percent: number | null) => void
+  onProgress?: (progress: DownloadProgress) => void
 ): Promise<'client-blob' | 'server-stream'> {
   const safeBase = title.replace(/[\\/:*?"<>|]/g, '-').trim() || 'savii-media';
   const finalFilename = safeBase.toLowerCase().endsWith(`.${variant.format}`)
@@ -358,25 +395,37 @@ export async function triggerOneClickDownload(
     : `${safeBase}.${variant.format}`;
 
   // Local assets or generated blobs download directly via client fetch -> Blob
-  const canTryClientDirect = !variant.requiresProxy || variant.url.startsWith('/') || variant.url.startsWith('blob:');
+  const canTryClientDirect =
+    !variant.requiresProxy || variant.url.startsWith('/') || variant.url.startsWith('blob:');
 
   if (canTryClientDirect) {
     try {
-      const res = await fetch(variant.url);
-      if (res.ok) {
-        const blob = await downloadResponseWithProgress(res, onProgress);
+      const { res, controller } = await fetchWithHeaderTimeout(variant.url, 7000);
+      if (res.ok && !isHtmlErrorResponse(res, variant.format)) {
+        const blob = await downloadResponseWithProgress(res, controller, onProgress, 15000);
         saveBlobToDisk(blob, finalFilename);
         return 'client-blob';
       }
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Ignore cancel failure
+      }
     } catch {
-      // Fall through to server proxy stream
+      // Fall through cleanly to server proxy stream
     }
   }
 
-  // Try fetching through /api/download with progress tracking so user stays inside SPA
+  // Reset progress indicator when handing off to proxy stream
+  onProgress?.({ percent: null, loadedBytes: 0 });
+
+  // Fetch through /api/download with header + chunk stall protection
   const proxyUrl = buildProxyDownloadUrl(variant.url, safeBase, variant.format, false);
-  const proxyRes = await fetch(proxyUrl);
-  if (!proxyRes.ok) {
+  const { res: proxyRes, controller: proxyController } = await fetchWithHeaderTimeout(
+    proxyUrl,
+    12000
+  );
+  if (!proxyRes.ok || isHtmlErrorResponse(proxyRes, variant.format)) {
     let errMsg = `Download failed with status ${proxyRes.status}.`;
     try {
       const errJson = (await proxyRes.json()) as { error?: string };
@@ -387,7 +436,7 @@ export async function triggerOneClickDownload(
     throw new Error(errMsg);
   }
 
-  const blob = await downloadResponseWithProgress(proxyRes, onProgress);
+  const blob = await downloadResponseWithProgress(proxyRes, proxyController, onProgress, 15000);
   saveBlobToDisk(blob, finalFilename);
   return 'server-stream';
 }
@@ -431,9 +480,10 @@ async function fetchVariantBytes(variant: MediaVariant, baseTitle: string): Prom
 
   if (canTryClientDirect) {
     try {
-      const res = await fetch(variant.url);
-      if (res.ok) {
-        const buffer = await res.arrayBuffer();
+      const { res, controller } = await fetchWithHeaderTimeout(variant.url, 7000);
+      if (res.ok && !isHtmlErrorResponse(res, variant.format)) {
+        const blob = await downloadResponseWithProgress(res, controller, undefined, 15000);
+        const buffer = await blob.arrayBuffer();
         if (buffer.byteLength > 0) return new Uint8Array(buffer);
       }
     } catch {
@@ -442,11 +492,15 @@ async function fetchVariantBytes(variant: MediaVariant, baseTitle: string): Prom
   }
 
   const proxyUrl = buildProxyDownloadUrl(variant.url, baseTitle, variant.format, false);
-  const proxyRes = await fetch(proxyUrl);
-  if (!proxyRes.ok) {
+  const { res: proxyRes, controller: proxyController } = await fetchWithHeaderTimeout(
+    proxyUrl,
+    12000
+  );
+  if (!proxyRes.ok || isHtmlErrorResponse(proxyRes, variant.format)) {
     throw new Error(`Status ${proxyRes.status}`);
   }
-  const buffer = await proxyRes.arrayBuffer();
+  const blob = await downloadResponseWithProgress(proxyRes, proxyController, undefined, 15000);
+  const buffer = await blob.arrayBuffer();
   if (buffer.byteLength === 0) {
     throw new Error('Empty response');
   }
@@ -528,38 +582,73 @@ export async function triggerBulkDownloadZip(
 
 async function downloadResponseWithProgress(
   res: Response,
-  onProgress?: (percent: number | null) => void
+  controller: AbortController,
+  onProgress?: (progress: DownloadProgress) => void,
+  stallTimeoutMs = 15000
 ): Promise<Blob> {
   const totalHeader = res.headers.get('content-length');
-  const total = totalHeader ? Number.parseInt(totalHeader, 10) : 0;
+  const parsedTotal = totalHeader ? Number.parseInt(totalHeader, 10) : 0;
+  const total = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : 0;
+  const contentType = res.headers.get('content-type') || 'application/octet-stream';
 
-  if (!res.body || !total || Number.isNaN(total)) {
-    onProgress?.(null);
-    return res.blob();
+  if (!res.body) {
+    const blob = await res.blob();
+    if (blob.size === 0) {
+      throw new Error('The source returned an empty file.');
+    }
+    onProgress?.({ percent: 100, loadedBytes: blob.size });
+    return blob;
   }
 
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let loaded = 0;
+  let lastEmit = 0;
 
   while (true) {
-    const { done, value } = await reader.read();
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let chunkResult: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunkResult = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          stallTimer = setTimeout(() => {
+            controller.abort(new Error('Stream stalled while downloading.'));
+            reject(new Error('Stream stalled while downloading.'));
+          }, stallTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+    }
+
+    const { done, value } = chunkResult;
     if (done) break;
     if (value) {
       chunks.push(value);
       loaded += value.byteLength;
-      onProgress?.(Math.min(99, Math.round((loaded / total) * 100)));
+      const now = Date.now();
+      if (onProgress && now - lastEmit >= 80) {
+        lastEmit = now;
+        onProgress({
+          percent: total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : null,
+          loadedBytes: loaded,
+        });
+      }
     }
   }
 
-  onProgress?.(100);
+  if (loaded === 0) {
+    throw new Error('The source returned an empty file.');
+  }
+
+  onProgress?.({ percent: 100, loadedBytes: loaded });
   const merged = new Uint8Array(loaded);
   let offset = 0;
   for (const chunk of chunks) {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  const contentType = res.headers.get('content-type') || 'application/octet-stream';
   return new Blob([merged], { type: contentType });
 }
 

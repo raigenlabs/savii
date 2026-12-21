@@ -21,7 +21,7 @@ import {
   triggerBulkDownloadZip,
   triggerOneClickDownload,
 } from '../lib/clientFallback';
-import type { BulkDownloadProgress } from '../lib/clientFallback';
+import type { BulkDownloadProgress, DownloadProgress } from '../lib/clientFallback';
 
 interface PreviewDeskProps {
   media: ResolvedMedia;
@@ -39,7 +39,7 @@ export default function PreviewDesk({
   const [activeItemIndex, setActiveItemIndex] = useState(0);
   const [selectedVariantId, setSelectedVariantId] = useState<string>('');
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'saved' | 'error'>('idle');
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [bulkState, setBulkState] = useState<'idle' | 'downloading' | 'saved' | 'error'>('idle');
   const [bulkProgress, setBulkProgress] = useState<BulkDownloadProgress | null>(null);
@@ -155,8 +155,8 @@ export default function PreviewDesk({
     setDownloadError(null);
 
     try {
-      await triggerOneClickDownload(activeVariant, activeItem.title || media.title, (pct) => {
-        setDownloadProgress(pct);
+      await triggerOneClickDownload(activeVariant, activeItem.title || media.title, (progress) => {
+        setDownloadProgress(progress);
       });
       setDownloadState('saved');
       onDownloaded(activeItem, activeVariant);
@@ -535,9 +535,20 @@ export default function PreviewDesk({
           {/* Primary One-Click Download & Bulk ZIP Actions */}
           <div className="space-y-3 pt-3 border-t border-[#E2E2E6]">
             {downloadError && (
-              <p className="text-[12px] text-[#B91C1C] font-medium leading-relaxed">
-                {downloadError}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#B91C1C] font-medium leading-relaxed">
+                <span>{downloadError}</span>
+                {activeVariant?.url.startsWith('http') && (
+                  <a
+                    href={activeVariant.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[#0777F4] hover:underline whitespace-nowrap shrink-0"
+                  >
+                    <span>Open Direct Stream</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
             )}
 
             <button
@@ -554,9 +565,11 @@ export default function PreviewDesk({
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>
-                    {downloadProgress !== null
-                      ? `Saving File (${downloadProgress}%)`
-                      : 'Preparing Stream...'}
+                    {downloadProgress?.percent !== null && downloadProgress?.percent !== undefined
+                      ? `Saving File (${downloadProgress.percent}%)`
+                      : downloadProgress && downloadProgress.loadedBytes > 0
+                        ? `Saving File (${formatBytes(downloadProgress.loadedBytes)})`
+                        : 'Preparing Stream...'}
                   </span>
                 </>
               ) : downloadState === 'saved' ? (
