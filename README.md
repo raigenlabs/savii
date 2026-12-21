@@ -1,13 +1,7 @@
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./public/savii-logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./public/savii-logo.svg" />
-    <img src="./public/savii-logo.svg" alt="savii logo" width="210" />
-  </picture>
+  <img src="./public/savii-icon.svg" alt="Savii logo" width="96" height="96" />
 
-  <br />
-
-  <img src="./public/savii-icon.svg" alt="savii app icon" width="76" height="76" />
+  <h1>Savii</h1>
 
   <h3>Save every link cleanly — zero watermarks, zero sign-ins, zero clutter.</h3>
 
@@ -160,11 +154,11 @@ The Express server binds to `0.0.0.0:3000` (or `process.env.PORT`) and serves bo
 
 ## Brand Assets
 
-Official brand SVGs live in `public/`:
+Official brand assets live in `public/`:
 
-- `public/savii-icon.svg` — Rounded concentric Savii badge (also wired as favicon and Apple touch icon in `index.html`).
-- `public/savii-logo.svg` — Light-mode horizontal logo lockup.
-- `public/savii-logo-dark.svg` — Dark-mode horizontal logo lockup.
+- `public/savii-icon.svg` — Blue circular concentric Savii logo (also used for favicons and app icons).
+- `public/savii-logo.svg` — Blue horizontal logo lockup.
+- `public/og-image.jpg` — `1200×630` Open Graph / X social share preview card.
 
 ## Security & Responsible Use
 
