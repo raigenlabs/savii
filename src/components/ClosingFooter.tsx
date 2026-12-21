@@ -16,6 +16,35 @@ export default function ClosingFooter({
   const [email, setEmail] = useState('');
   const [status, setStatus] = useState<'idle' | 'error' | 'subscribed'>('idle');
 
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  const handleShare = async () => {
+    const shareData = {
+      title: 'savii — Universal Media Downloader',
+      text: 'Save original-quality videos, Reels, X posts, Pinterest pins, GIFs, and audio in one clean click with savii.',
+      url: window.location.href,
+    };
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share(shareData);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    try {
+      await navigator.clipboard.writeText(shareData.url);
+      setCopiedShare(true);
+      window.setTimeout(() => setCopiedShare(false), 2000);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
+  };
+
   const handleSubscribe = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = email.trim();
@@ -90,22 +119,47 @@ export default function ClosingFooter({
             </div>
 
             <div className="flex items-center gap-3">
-              {[
-                { label: 'Web', icon: Globe, action: () => onJumpToSection('downloader') },
-                { label: 'Share', icon: Share2, action: () => onJumpToSection('showcase') },
-                { label: 'Preferences', icon: Mail, action: onOpenPreferences },
-                { label: 'Archive', icon: Github, action: () => onJumpToSection('archive') },
-              ].map(({ label, icon: Icon, action }) => (
-                <button
-                  key={label}
-                  type="button"
-                  onClick={action}
-                  aria-label={label}
-                  className="w-10 h-10 rounded-full border border-white/18 bg-white/5 hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  <Icon className="w-4 h-4 text-white" />
-                </button>
-              ))}
+              <a
+                href="https://raigenlabs.vercel.app"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Visit Raigen Labs website"
+                title="Raigen Labs"
+                className="w-10 h-10 rounded-full border border-white/18 bg-white/5 hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <Globe className="w-4 h-4 text-white" />
+              </a>
+              <button
+                type="button"
+                onClick={handleShare}
+                aria-label={copiedShare ? 'Link copied' : 'Share savii'}
+                title={copiedShare ? 'Link copied' : 'Share'}
+                className="w-10 h-10 rounded-full border border-white/18 bg-white/5 hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                {copiedShare ? (
+                  <Check className="w-4 h-4 text-white" />
+                ) : (
+                  <Share2 className="w-4 h-4 text-white" />
+                )}
+              </button>
+              <a
+                href="mailto:raignlabs@gmail.com"
+                aria-label="Email raignlabs@gmail.com"
+                title="raignlabs@gmail.com"
+                className="w-10 h-10 rounded-full border border-white/18 bg-white/5 hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <Mail className="w-4 h-4 text-white" />
+              </a>
+              <a
+                href="https://github.com/raigenlabs/savii"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Savii on GitHub"
+                title="GitHub"
+                className="w-10 h-10 rounded-full border border-white/18 bg-white/5 hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <Github className="w-4 h-4 text-white" />
+              </a>
             </div>
           </div>
 
