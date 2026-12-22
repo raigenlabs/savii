@@ -258,18 +258,22 @@ export default function App() {
   const handleBulkDownloaded = (
     savedCount: number,
     firstItem: MediaItem,
-    firstVariant: MediaVariant
+    firstVariant: MediaVariant,
+    format: 'zip' | 'pdf' = 'zip'
   ) => {
     if (!prefs.autoSaveArchive || !resolvedMedia) return;
+    const isPdf = format === 'pdf';
     const entry: ArchiveEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       sourceUrl: resolvedMedia.sourceUrl,
       platform: resolvedMedia.platform,
       platformLabel: resolvedMedia.platformLabel,
-      title: `${resolvedMedia.title} (${savedCount} items)`,
-      kind: firstVariant.kind,
-      format: 'zip',
-      quality: `${savedCount} files`,
+      title: isPdf
+        ? `${resolvedMedia.title} (${savedCount} images)`
+        : `${resolvedMedia.title} (${savedCount} items)`,
+      kind: isPdf ? 'image' : firstVariant.kind,
+      format,
+      quality: isPdf ? `${savedCount} pages` : `${savedCount} files`,
       thumbnailUrl:
         firstItem.thumbnailUrl &&
         (firstItem.thumbnailUrl.startsWith('/') || firstItem.thumbnailUrl.startsWith('http'))

@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   Film,
   FolderDown,
   Image as ImageIcon,
@@ -18,6 +19,8 @@ import {
   formatBytes,
   formatDuration,
   getDisplayPreviewUrl,
+  getPdfEligibleItems,
+  triggerBulkDownloadPdf,
   triggerBulkDownloadZip,
   triggerOneClickDownload,
 } from '../lib/clientFallback';
@@ -26,7 +29,12 @@ import type { BulkDownloadProgress, DownloadProgress } from '../lib/clientFallba
 interface PreviewDeskProps {
   media: ResolvedMedia;
   onDownloaded: (item: MediaItem, variant: MediaVariant) => void;
-  onBulkDownloaded?: (savedCount: number, firstItem: MediaItem, firstVariant: MediaVariant) => void;
+  onBulkDownloaded?: (
+    savedCount: number,
+    firstItem: MediaItem,
+    firstVariant: MediaVariant,
+    format: 'zip' | 'pdf'
+  ) => void;
   onOpenPreferences: () => void;
 }
 
@@ -41,6 +49,7 @@ export default function PreviewDesk({
   const [downloadState, setDownloadState] = useState<'idle' | 'downloading' | 'saved' | 'error'>('idle');
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [bulkFormat, setBulkFormat] = useState<'zip' | 'pdf' | null>(null);
   const [bulkState, setBulkState] = useState<'idle' | 'downloading' | 'saved' | 'error'>('idle');
   const [bulkProgress, setBulkProgress] = useState<BulkDownloadProgress | null>(null);
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
@@ -64,6 +73,7 @@ export default function PreviewDesk({
     setDownloadState('idle');
     setDownloadProgress(null);
     setDownloadError(null);
+    setBulkFormat(null);
     setBulkState('idle');
     setBulkProgress(null);
     setBulkNotice(null);
@@ -171,10 +181,14 @@ export default function PreviewDesk({
     }
   };
 
+  const pdfEligibleItems = getPdfEligibleItems(items);
+  const canExportPdf = pdfEligibleItems.length >= 2;
+
   const handleBulkDownload = async () => {
     if (items.length < 2 || bulkState === 'downloading') return;
+    setBulkFormat('zip');
     setBulkState('downloading');
-    setBulkProgress({ completed: 0, total: items.length, currentTitle: '' });
+    setBulkProgress({ completed: 0, total: items.length, currentTitle: '', phase: 'fetching' });
     setBulkNotice(null);
     setBulkError(null);
 
@@ -190,15 +204,63 @@ export default function PreviewDesk({
       }
       const first = result.savedEntries[0];
       if (first) {
-        onBulkDownloaded?.(result.savedCount, first.item, first.variant);
+        onBulkDownloaded?.(result.savedCount, first.item, first.variant, 'zip');
       }
       setTimeout(() => {
         setBulkState((prev) => (prev === 'saved' ? 'idle' : prev));
+        setBulkFormat((prev) => (prev === 'zip' ? null : prev));
       }, 3600);
     } catch (err) {
       setBulkState('error');
       setBulkError(
         err instanceof Error ? err.message : 'Unable to bundle carousel items into a ZIP.'
+      );
+    }
+  };
+
+  const handleBulkPdfDownload = async () => {
+    if (!canExportPdf || bulkState === 'downloading') return;
+    setBulkFormat('pdf');
+    setBulkState('downloading');
+    setBulkProgress({
+      completed: 0,
+      total: pdfEligibleItems.length,
+      currentTitle: '',
+      phase: 'fetching',
+    });
+    setBulkNotice(null);
+    setBulkError(null);
+
+    try {
+      const result = await triggerBulkDownloadPdf(pdfEligibleItems, media.title, (progress) => {
+        setBulkProgress(progress);
+      });
+      setBulkState('saved');
+      const nonImageCount = items.length - pdfEligibleItems.length;
+      if (result.skippedCount > 0 || nonImageCount > 0) {
+        const parts: string[] = [];
+        if (result.skippedCount > 0) {
+          parts.push(`${result.skippedCount} failed`);
+        }
+        if (nonImageCount > 0) {
+          parts.push(`${nonImageCount} video${nonImageCount === 1 ? '' : 's'} omitted`);
+        }
+        setBulkNotice(
+          `Saved ${result.savedCount} image${result.savedCount === 1 ? '' : 's'} as PDF (${parts.join(', ')} — use ZIP for all files).`
+        );
+      }
+      const first = result.savedEntries[0];
+      if (first) {
+        onBulkDownloaded?.(result.savedCount, first.item, first.variant, 'pdf');
+      }
+      setTimeout(() => {
+        setBulkState((prev) => (prev === 'saved' ? 'idle' : prev));
+        setBulkFormat((prev) => (prev === 'pdf' ? null : prev));
+      }, 3600);
+    } catch (err) {
+      setBulkState('error');
+      setBulkError(
+        err instanceof Error ? err.message : 'Unable to combine images into a PDF.'
       );
     }
   };
@@ -598,37 +660,77 @@ export default function PreviewDesk({
                 {bulkNotice && (
                   <p className="text-[12px] text-[#6B6B6B] leading-relaxed">{bulkNotice}</p>
                 )}
-                <button
-                  type="button"
-                  onClick={handleBulkDownload}
-                  disabled={bulkState === 'downloading'}
-                  className={`w-full py-3 px-5 rounded-full font-semibold text-[14px] flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                    bulkState === 'saved'
-                      ? 'bg-[#0F766E]/10 text-[#0F766E]'
-                      : 'bg-[#CFDAFB] text-[#111111] hover:bg-[#BECDFA]'
-                  }`}
-                >
-                  {bulkState === 'downloading' ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>
-                        {bulkProgress
-                          ? `Bundling ${Math.min(bulkProgress.completed + 1, bulkProgress.total)} of ${bulkProgress.total}...`
-                          : 'Bundling ZIP...'}
-                      </span>
-                    </>
-                  ) : bulkState === 'saved' ? (
-                    <>
-                      <Check className="w-4 h-4" />
-                      <span>Saved All ({items.length}) as ZIP</span>
-                    </>
-                  ) : (
-                    <>
-                      <FolderDown className="w-4 h-4" />
-                      <span>Download All ({items.length}) as ZIP</span>
-                    </>
+                <div className={canExportPdf ? 'grid grid-cols-1 sm:grid-cols-2 gap-2.5' : ''}>
+                  <button
+                    type="button"
+                    onClick={handleBulkDownload}
+                    disabled={bulkState === 'downloading'}
+                    className={`w-full py-3 px-4 rounded-full font-semibold text-[14px] flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                      bulkState === 'saved' && bulkFormat === 'zip'
+                        ? 'bg-[#0F766E]/10 text-[#0F766E]'
+                        : 'bg-[#CFDAFB] text-[#111111] hover:bg-[#BECDFA]'
+                    }`}
+                  >
+                    {bulkState === 'downloading' && bulkFormat === 'zip' ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>
+                          {bulkProgress?.phase === 'building'
+                            ? 'Creating ZIP...'
+                            : bulkProgress
+                              ? `ZIP ${Math.min(bulkProgress.completed + 1, bulkProgress.total)}/${bulkProgress.total}...`
+                              : 'Bundling ZIP...'}
+                        </span>
+                      </>
+                    ) : bulkState === 'saved' && bulkFormat === 'zip' ? (
+                      <>
+                        <Check className="w-4 h-4" />
+                        <span>{canExportPdf ? `Saved ZIP (${items.length})` : `Saved All (${items.length}) as ZIP`}</span>
+                      </>
+                    ) : (
+                      <>
+                        <FolderDown className="w-4 h-4" />
+                        <span>{canExportPdf ? `All (${items.length}) · ZIP` : `Download All (${items.length}) as ZIP`}</span>
+                      </>
+                    )}
+                  </button>
+
+                  {canExportPdf && (
+                    <button
+                      type="button"
+                      onClick={handleBulkPdfDownload}
+                      disabled={bulkState === 'downloading'}
+                      className={`w-full py-3 px-4 rounded-full font-semibold text-[14px] flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 border ${
+                        bulkState === 'saved' && bulkFormat === 'pdf'
+                          ? 'bg-[#0F766E]/10 border-[#0F766E]/25 text-[#0F766E]'
+                          : 'bg-[#FFFFFF] border-[#D4D4DC] text-[#111111] hover:bg-[#F4F4F4]'
+                      }`}
+                    >
+                      {bulkState === 'downloading' && bulkFormat === 'pdf' ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>
+                            {bulkProgress?.phase === 'building'
+                              ? 'Creating PDF...'
+                              : bulkProgress
+                                ? `PDF ${Math.min(bulkProgress.completed + 1, bulkProgress.total)}/${bulkProgress.total}...`
+                                : 'Building PDF...'}
+                          </span>
+                        </>
+                      ) : bulkState === 'saved' && bulkFormat === 'pdf' ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          <span>Saved PDF ({pdfEligibleItems.length})</span>
+                        </>
+                      ) : (
+                        <>
+                          <FileText className="w-4 h-4" />
+                          <span>Images ({pdfEligibleItems.length}) · PDF</span>
+                        </>
+                      )}
+                    </button>
                   )}
-                </button>
+                </div>
               </div>
             )}
 

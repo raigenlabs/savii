@@ -1,4 +1,5 @@
 import { zipSync } from 'fflate';
+import { buildImagesPdf } from './pdfBuilder';
 import type { MediaItem, MediaKind, MediaVariant, ResolvedMedia } from '../types/media';
 
 const EXT_KIND_MAP: Record<string, { kind: MediaKind; format: string }> = {
@@ -445,12 +446,20 @@ export interface BulkDownloadProgress {
   completed: number;
   total: number;
   currentTitle: string;
+  phase?: 'fetching' | 'building';
 }
 
 export interface BulkDownloadResult {
   savedCount: number;
   skippedCount: number;
   zipFilename: string;
+  savedEntries: Array<{ item: MediaItem; variant: MediaVariant }>;
+}
+
+export interface BulkPdfResult {
+  savedCount: number;
+  skippedCount: number;
+  pdfFilename: string;
   savedEntries: Array<{ item: MediaItem; variant: MediaVariant }>;
 }
 
@@ -461,6 +470,34 @@ function selectPrimaryBulkVariant(item: MediaItem): MediaVariant | undefined {
     item.variants.find((v) => v.kind === 'image' || v.kind === 'gif') ??
     item.variants[0]
   );
+}
+
+const PDF_FORMAT_PRIORITY: Record<string, number> = {
+  jpg: 0,
+  jpeg: 0,
+  png: 1,
+  webp: 2,
+  avif: 3,
+  gif: 4,
+};
+
+function selectPdfImageVariant(item: MediaItem): MediaVariant | undefined {
+  const candidates = item.variants.filter((v) => v.kind === 'image' || v.kind === 'gif');
+  if (candidates.length === 0) return undefined;
+
+  return [...candidates].sort((a, b) => {
+    const aArea = (a.width ?? 0) * (a.height ?? 0);
+    const bArea = (b.width ?? 0) * (b.height ?? 0);
+    if (aArea !== bArea) return bArea - aArea;
+
+    const aPrio = PDF_FORMAT_PRIORITY[a.format.toLowerCase()] ?? 10;
+    const bPrio = PDF_FORMAT_PRIORITY[b.format.toLowerCase()] ?? 10;
+    return aPrio - bPrio;
+  })[0];
+}
+
+export function getPdfEligibleItems(items: MediaItem[]): MediaItem[] {
+  return items.filter((item) => Boolean(selectPdfImageVariant(item)));
 }
 
 function sanitizeArchiveSegment(input: string, fallback: string): string {
@@ -474,7 +511,10 @@ function sanitizeArchiveSegment(input: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-async function fetchVariantBytes(variant: MediaVariant, baseTitle: string): Promise<Uint8Array> {
+async function fetchVariantData(
+  variant: MediaVariant,
+  baseTitle: string
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
   const canTryClientDirect =
     !variant.requiresProxy || variant.url.startsWith('/') || variant.url.startsWith('blob:');
 
@@ -482,9 +522,12 @@ async function fetchVariantBytes(variant: MediaVariant, baseTitle: string): Prom
     try {
       const { res, controller } = await fetchWithHeaderTimeout(variant.url, 7000);
       if (res.ok && !isHtmlErrorResponse(res, variant.format)) {
+        const mimeType = res.headers.get('content-type') || '';
         const blob = await downloadResponseWithProgress(res, controller, undefined, 15000);
         const buffer = await blob.arrayBuffer();
-        if (buffer.byteLength > 0) return new Uint8Array(buffer);
+        if (buffer.byteLength > 0) {
+          return { bytes: new Uint8Array(buffer), mimeType: mimeType || blob.type };
+        }
       }
     } catch {
       // Fall through to server proxy stream
@@ -499,12 +542,13 @@ async function fetchVariantBytes(variant: MediaVariant, baseTitle: string): Prom
   if (!proxyRes.ok || isHtmlErrorResponse(proxyRes, variant.format)) {
     throw new Error(`Status ${proxyRes.status}`);
   }
+  const mimeType = proxyRes.headers.get('content-type') || '';
   const blob = await downloadResponseWithProgress(proxyRes, proxyController, undefined, 15000);
   const buffer = await blob.arrayBuffer();
   if (buffer.byteLength === 0) {
     throw new Error('Empty response');
   }
-  return new Uint8Array(buffer);
+  return { bytes: new Uint8Array(buffer), mimeType: mimeType || blob.type };
 }
 
 export async function triggerBulkDownloadZip(
@@ -528,6 +572,7 @@ export async function triggerBulkDownloadZip(
       completed: i,
       total,
       currentTitle: item.title || `Item ${i + 1}`,
+      phase: 'fetching',
     });
 
     if (!variant) {
@@ -537,7 +582,7 @@ export async function triggerBulkDownloadZip(
 
     try {
       const safeItemBase = sanitizeArchiveSegment(item.title || collectionSlug, `item-${i + 1}`);
-      const bytes = await fetchVariantBytes(variant, safeItemBase);
+      const { bytes } = await fetchVariantData(variant, safeItemBase);
       const ext = (variant.format || 'bin').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'bin';
       const indexPrefix = String(i + 1).padStart(padWidth, '0');
       let entryName = `${indexPrefix}-${safeItemBase}.${ext}`;
@@ -557,12 +602,20 @@ export async function triggerBulkDownloadZip(
       completed: i + 1,
       total,
       currentTitle: item.title || `Item ${i + 1}`,
+      phase: 'fetching',
     });
   }
 
   if (savedEntries.length === 0) {
     throw new Error('Could not download any items from this carousel.');
   }
+
+  onProgress?.({
+    completed: total,
+    total,
+    currentTitle: collectionTitle,
+    phase: 'building',
+  });
 
   // Store-only ZIP (level 0) avoids wasting CPU/memory recompressing JPG/MP4/WEBP files
   const zippedBytes = zipSync(files, { level: 0 });
@@ -577,6 +630,81 @@ export async function triggerBulkDownloadZip(
     skippedCount,
     zipFilename,
     savedEntries,
+  };
+}
+
+export async function triggerBulkDownloadPdf(
+  items: MediaItem[],
+  collectionTitle: string,
+  onProgress?: (progress: BulkDownloadProgress) => void
+): Promise<BulkPdfResult> {
+  const total = items.length;
+  const collectedImages: Array<{ bytes: Uint8Array; mimeType: string }> = [];
+  const savedEntries: Array<{ item: MediaItem; variant: MediaVariant }> = [];
+  let skippedCount = 0;
+
+  const collectionSlug = sanitizeArchiveSegment(collectionTitle, 'savii-collection');
+
+  for (let i = 0; i < total; i++) {
+    const item = items[i];
+    const variant = selectPdfImageVariant(item);
+    onProgress?.({
+      completed: i,
+      total,
+      currentTitle: item.title || `Image ${i + 1}`,
+      phase: 'fetching',
+    });
+
+    if (!variant) {
+      skippedCount += 1;
+      continue;
+    }
+
+    try {
+      const safeItemBase = sanitizeArchiveSegment(item.title || collectionSlug, `image-${i + 1}`);
+      const data = await fetchVariantData(variant, safeItemBase);
+      collectedImages.push(data);
+      savedEntries.push({ item, variant });
+    } catch {
+      skippedCount += 1;
+    }
+
+    onProgress?.({
+      completed: i + 1,
+      total,
+      currentTitle: item.title || `Image ${i + 1}`,
+      phase: 'fetching',
+    });
+  }
+
+  if (collectedImages.length === 0) {
+    throw new Error('Could not find any downloadable images to include in a PDF.');
+  }
+
+  onProgress?.({
+    completed: total,
+    total,
+    currentTitle: collectionTitle,
+    phase: 'building',
+  });
+
+  const { blob: pdfBlob, pageCount, includedIndexes } = await buildImagesPdf(collectedImages, {
+    title: collectionTitle,
+    creator: 'savii',
+  });
+  const pdfFilename = `${collectionSlug}-${pageCount}-images.pdf`;
+  saveBlobToDisk(pdfBlob, pdfFilename);
+
+  const finalSkippedCount = skippedCount + (collectedImages.length - pageCount);
+  const finalSavedEntries = includedIndexes
+    .map((idx) => savedEntries[idx])
+    .filter((entry): entry is { item: MediaItem; variant: MediaVariant } => Boolean(entry));
+
+  return {
+    savedCount: pageCount,
+    skippedCount: finalSkippedCount,
+    pdfFilename,
+    savedEntries: finalSavedEntries,
   };
 }
 
