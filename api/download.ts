@@ -50,6 +50,9 @@ function inferRefererHeaders(targetUrl: string): Record<string, string> {
     if (host.includes('twimg.com')) {
       return { Referer: 'https://x.com/' };
     }
+    if (host.includes('licdn.com') || host.includes('linkedin.com')) {
+      return { Referer: 'https://www.linkedin.com/' };
+    }
   } catch {
     return {};
   }
@@ -177,8 +180,10 @@ export default async function handler(req: DownloadRequest, res: DownloadRespons
       'Content-Length, Content-Range, Content-Disposition'
     );
 
-    const contentLength = response.headers.get('content-length');
-    if (contentLength && !response.headers.get('content-encoding')) {
+    const contentLength =
+      response.headers.get('content-length') ||
+      (response.status === 200 ? response.headers.get('x-ambry-blob-size') : null);
+    if (contentLength && /^\d+$/.test(contentLength) && !response.headers.get('content-encoding')) {
       res.setHeader('Content-Length', contentLength);
     }
 

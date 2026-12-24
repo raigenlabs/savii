@@ -5,6 +5,7 @@ export type PlatformId =
   | 'twitter'
   | 'reddit'
   | 'vimeo'
+  | 'linkedin'
   | 'giphy'
   | 'tenor'
   | 'imgur'

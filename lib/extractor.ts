@@ -135,6 +135,14 @@ function detectPlatform(url: URL): { id: PlatformId; label: string } {
   if (host.endsWith('vimeo.com')) {
     return { id: 'vimeo', label: 'Vimeo' };
   }
+  if (
+    host === 'lnkd.in' ||
+    host.endsWith('.lnkd.in') ||
+    host === 'linkedin.com' ||
+    host.endsWith('.linkedin.com')
+  ) {
+    return { id: 'linkedin', label: 'LinkedIn' };
+  }
   if (host.endsWith('giphy.com')) {
     return { id: 'giphy', label: 'Giphy' };
   }
@@ -2592,6 +2600,441 @@ async function extractVimeo(url: URL): Promise<ResolvedMedia | null> {
   }
 }
 
+interface LinkedInSourceCandidate {
+  url: string;
+  format: string;
+  quality: string;
+  height: number;
+  bitrate: number;
+  sizeBytes?: number;
+}
+
+function parseLinkedInQuality(url: string): { quality: string; height: number } {
+  const resMatch = url.match(/\/mp4-(\d{3,4})p-/i) || url.match(/(\d{3,4})p/i);
+  if (resMatch) {
+    const h = Number.parseInt(resMatch[1], 10);
+    if (Number.isFinite(h) && h > 0) {
+      return { quality: `${h}p`, height: h };
+    }
+  }
+  if (/\.m3u8(\?|$)/i.test(url) || /\/playlist\/vid\/.*\/hls/i.test(url)) {
+    return { quality: 'HLS', height: 0 };
+  }
+  return { quality: 'HD', height: 0 };
+}
+
+function extractLinkedInUrn(urlStr: string, html: string): string | null {
+  const sources = [urlStr, html];
+  for (const src of sources) {
+    const urnMatch = src.match(/urn:li:(activity|ugcPost|share):(\d{8,25})/i);
+    if (urnMatch) {
+      return `urn:li:${urnMatch[1]}:${urnMatch[2]}`;
+    }
+    const slugMatch = src.match(/-(activity|ugcPost|share)-(\d{8,25})(?:-|\b|\/|\?)/i);
+    if (slugMatch) {
+      return `urn:li:${slugMatch[1]}:${slugMatch[2]}`;
+    }
+  }
+  return null;
+}
+
+function parseIsoDurationSeconds(raw?: string): number | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const m = raw.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+  if (!m) return undefined;
+  const h = m[1] ? Number.parseInt(m[1], 10) : 0;
+  const min = m[2] ? Number.parseInt(m[2], 10) : 0;
+  const sec = m[3] ? Math.round(Number.parseFloat(m[3])) : 0;
+  const total = h * 3600 + min * 60 + sec;
+  return total > 0 ? total : undefined;
+}
+
+function parseLinkedInMarkup(html: string, finalUrl: string): {
+  title: string;
+  author?: string;
+  durationSeconds?: number;
+  posterUrl?: string;
+  videos: LinkedInSourceCandidate[];
+  images: string[];
+} {
+  const meta = extractMetaMap(html);
+  const videoMap = new Map<string, LinkedInSourceCandidate>();
+
+  const addVideoCandidate = (rawUrl: string, mimeHint?: string, bitrateHint?: number) => {
+    try {
+      const cleaned = decodeHtmlEntities(rawUrl).replace(/\\u0026/gi, '&').replace(/\\\//g, '/').trim();
+      const parsed = new URL(cleaned, finalUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return;
+      const fullUrl = parsed.toString();
+
+      const isHls =
+        /\.m3u8(\?|$)/i.test(fullUrl) ||
+        /mpegurl/i.test(mimeHint || '') ||
+        /\/hls/i.test(parsed.pathname);
+      const format = isHls ? 'm3u8' : 'mp4';
+      const { quality, height } = parseLinkedInQuality(fullUrl);
+      const bitrate = Number.isFinite(bitrateHint) && (bitrateHint ?? 0) > 0 ? Number(bitrateHint) : 0;
+
+      const existing = videoMap.get(fullUrl);
+      if (existing) {
+        if (bitrate > existing.bitrate) existing.bitrate = bitrate;
+        if (height > existing.height) {
+          existing.height = height;
+          existing.quality = quality;
+        }
+        return;
+      }
+
+      videoMap.set(fullUrl, {
+        url: fullUrl,
+        format,
+        quality,
+        height,
+        bitrate,
+      });
+    } catch {
+      // Skip malformed video candidate
+    }
+  };
+
+  let posterUrl: string | undefined;
+  let jsonLdTitle: string | undefined;
+  let jsonLdAuthor: string | undefined;
+  let durationSeconds: number | undefined;
+  const imageSet = new Set<string>();
+
+  // 1. Parse <video data-sources="[...]" data-poster-url="...">
+  const posterRe = /data-poster-url\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  let match: RegExpExecArray | null;
+  while ((match = posterRe.exec(html)) !== null) {
+    const rawPoster = decodeHtmlEntities(match[1] || match[2] || '').trim();
+    if (rawPoster.startsWith('http://') || rawPoster.startsWith('https://')) {
+      posterUrl = rawPoster;
+      break;
+    }
+  }
+
+  const dataSourcesRe = /data-sources\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  while ((match = dataSourcesRe.exec(html)) !== null) {
+    const decoded = decodeHtmlEntities(match[1] || match[2] || '').trim();
+    if (!decoded.startsWith('[')) continue;
+    try {
+      const parsed = JSON.parse(decoded) as Array<{
+        src?: string;
+        type?: string;
+        'data-bitrate'?: number | string;
+      }>;
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (!entry || typeof entry.src !== 'string') continue;
+        const typeStr = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
+        if (typeStr && !typeStr.startsWith('video/') && !typeStr.includes('mpegurl')) continue;
+        const bitrate =
+          typeof entry['data-bitrate'] === 'number'
+            ? entry['data-bitrate']
+            : typeof entry['data-bitrate'] === 'string'
+              ? Number.parseInt(entry['data-bitrate'], 10)
+              : 0;
+        addVideoCandidate(entry.src, typeStr, bitrate);
+      }
+    } catch {
+      // Ignore malformed data-sources JSON
+    }
+  }
+
+  // 2. Parse JSON-LD (VideoObject / SocialMediaPosting)
+  const ldRe = /<script[^>]+type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  while ((match = ldRe.exec(html)) !== null) {
+    try {
+      const rawJson = match[1].trim();
+      if (!rawJson) continue;
+      const obj = JSON.parse(rawJson) as Record<string, unknown>;
+      const typeVal = String(obj['@type'] ?? '').toLowerCase();
+      if (typeVal.includes('videoobject') || obj.contentUrl) {
+        if (typeof obj.contentUrl === 'string') {
+          addVideoCandidate(obj.contentUrl, 'video/mp4');
+        }
+        if (typeof obj.headline === 'string' && obj.headline.trim()) {
+          jsonLdTitle = jsonLdTitle || decodeHtmlEntities(obj.headline.trim());
+        } else if (typeof obj.name === 'string' && obj.name.trim()) {
+          jsonLdTitle = jsonLdTitle || decodeHtmlEntities(obj.name.trim());
+        }
+        if (typeof obj.duration === 'string') {
+          durationSeconds = durationSeconds || parseIsoDurationSeconds(obj.duration);
+        }
+        if (!posterUrl && typeof obj.thumbnailUrl === 'string' && obj.thumbnailUrl.startsWith('http')) {
+          posterUrl = decodeHtmlEntities(obj.thumbnailUrl);
+        }
+        const authorObj = (obj.author ?? obj.creator) as { name?: string } | undefined;
+        if (!jsonLdAuthor && authorObj && typeof authorObj.name === 'string' && authorObj.name.trim()) {
+          jsonLdAuthor = decodeHtmlEntities(authorObj.name.trim());
+        }
+      } else if (typeVal.includes('socialmediaposting')) {
+        if (!jsonLdTitle && typeof obj.headline === 'string' && obj.headline.trim()) {
+          jsonLdTitle = decodeHtmlEntities(obj.headline.trim());
+        }
+        const authorObj = obj.author as { name?: string } | undefined;
+        if (!jsonLdAuthor && authorObj && typeof authorObj.name === 'string' && authorObj.name.trim()) {
+          jsonLdAuthor = decodeHtmlEntities(authorObj.name.trim());
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  }
+
+  // 3. OpenGraph video meta fallback
+  for (const key of ['og:video:secure_url', 'og:video:url', 'og:video']) {
+    for (const val of meta[key] ?? []) {
+      if (
+        /\.(mp4|webm|mov|m4v|m3u8)(\?|$)/i.test(val) ||
+        /dms\.licdn\.com\/playlist\/vid/i.test(val)
+      ) {
+        addVideoCandidate(val);
+      }
+    }
+  }
+
+  // 4. Regex scan for dms.licdn.com playlist video URLs if none parsed above
+  if (videoMap.size === 0) {
+    const dmsVideoRe = /https?:\/\/dms\.licdn\.com\/playlist\/vid\/[^\s"'<>\\]+/gi;
+    while ((match = dmsVideoRe.exec(html)) !== null) {
+      const candidate = match[0];
+      if (/thumbnail|videocover|play-button/i.test(candidate)) continue;
+      addVideoCandidate(candidate);
+    }
+  }
+
+  // 5. Clean image fallback for non-video LinkedIn image/carousel posts
+  if (videoMap.size === 0) {
+    const feedImgRe = /https?:\/\/media\.licdn\.com\/dms\/image\/[^\s"'<>\\]+/gi;
+    while ((match = feedImgRe.exec(html)) !== null) {
+      const rawImg = decodeHtmlEntities(match[0]).replace(/\\u0026/gi, '&');
+      if (/feedshare-shrink_|feedshare-image|videocover-high/i.test(rawImg)) {
+        if (!/profile-displayphoto|company-logo|play-button-overlay/i.test(rawImg)) {
+          imageSet.add(rawImg);
+        }
+      }
+    }
+    if (imageSet.size === 0) {
+      for (const key of ['og:image:secure_url', 'og:image', 'twitter:image']) {
+        for (const val of meta[key] ?? []) {
+          const decoded = decodeHtmlEntities(val);
+          if (decoded.startsWith('http') && !/static\.licdn\.com\/.*logo/i.test(decoded)) {
+            imageSet.add(decoded);
+          }
+        }
+      }
+    }
+  }
+
+  if (!posterUrl) {
+    const ogImg = meta['og:image:secure_url']?.[0] || meta['og:image']?.[0];
+    if (ogImg) posterUrl = decodeHtmlEntities(ogImg);
+  }
+
+  // Derive clean title & author
+  const ogTitleRaw = meta['og:title']?.[0] ? decodeHtmlEntities(meta['og:title'][0]) : '';
+  const ogParts = ogTitleRaw
+    .split('|')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  let author = jsonLdAuthor;
+  if (!author && ogParts.length >= 2) {
+    const maybeAuthor = ogParts.length >= 3 ? ogParts[ogParts.length - 2] : ogParts[ogParts.length - 1];
+    if (maybeAuthor && !/\bcomments?\b|\blikes?\b|\breactions?\b|linkedin/i.test(maybeAuthor)) {
+      author = maybeAuthor;
+    }
+  }
+  const titleCandidate =
+    jsonLdTitle ||
+    (ogParts[0] && !/^#/.test(ogParts[0]) ? ogParts[0] : '') ||
+    (meta['og:description']?.[0]
+      ? decodeHtmlEntities(meta['og:description'][0]).split(/\r?\n/)[0].trim()
+      : '') ||
+    extractTitle(html, meta, 'LinkedIn Post');
+  const title = titleCandidate.slice(0, 140) || 'LinkedIn Post';
+
+  const videos = Array.from(videoMap.values()).sort((a, b) => {
+    const aDirect = a.format === 'mp4' ? 0 : 1;
+    const bDirect = b.format === 'mp4' ? 0 : 1;
+    if (aDirect !== bDirect) return aDirect - bDirect;
+    if (b.height !== a.height) return b.height - a.height;
+    return b.bitrate - a.bitrate;
+  });
+
+  return {
+    title,
+    author,
+    durationSeconds,
+    posterUrl,
+    videos,
+    images: Array.from(imageSet).slice(0, 20),
+  };
+}
+
+async function probeLinkedInVideoSizes(candidates: LinkedInSourceCandidate[]): Promise<void> {
+  const targets = candidates.filter((c) => c.format === 'mp4').slice(0, 4);
+  await Promise.allSettled(
+    targets.map(async (c) => {
+      try {
+        const { response } = await safeFetch(c.url, {
+          method: 'HEAD',
+          headers: { Referer: 'https://www.linkedin.com/' },
+          timeoutMs: 4000,
+        });
+        const len =
+          response.headers.get('content-length') ||
+          response.headers.get('x-ambry-blob-size');
+        if (len && /^\d+$/.test(len)) {
+          const parsed = Number.parseInt(len, 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            c.sizeBytes = parsed;
+          }
+        }
+      } catch {
+        // Optional size probe
+      }
+    })
+  );
+}
+
+async function extractLinkedIn(url: URL, cobaltApiUrl?: string): Promise<ResolvedMedia | null> {
+  const headers = {
+    Accept: 'text/html,application/xhtml+xml,*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    Referer: 'https://www.linkedin.com/',
+  };
+
+  let finalUrl = url.toString();
+  let html = '';
+  try {
+    const res = await safeFetch(url.toString(), { headers, timeoutMs: 12000 });
+    finalUrl = res.finalUrl;
+
+    // If an lnkd.in short URL redirects to an external site, delegate to its extractor
+    const finalHost = new URL(finalUrl).hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      finalHost !== 'lnkd.in' &&
+      !finalHost.endsWith('.lnkd.in') &&
+      finalHost !== 'linkedin.com' &&
+      !finalHost.endsWith('.linkedin.com')
+    ) {
+      return extractMediaFromUrl(finalUrl, cobaltApiUrl);
+    }
+
+    html = await readTextWithLimit(res.response);
+  } catch {
+    return null;
+  }
+
+  let parsed = parseLinkedInMarkup(html, finalUrl);
+
+  // If the main post page omitted video markup, try LinkedIn's public embed page
+  if (parsed.videos.length === 0) {
+    const urn = extractLinkedInUrn(finalUrl, html);
+    if (urn) {
+      try {
+        const embedUrl = `https://www.linkedin.com/embed/feed/update/${encodeURIComponent(urn)}`;
+        const embedRes = await safeFetch(embedUrl, { headers, timeoutMs: 10000 });
+        const embedHtml = await readTextWithLimit(embedRes.response);
+        const embedParsed = parseLinkedInMarkup(embedHtml, embedRes.finalUrl);
+        if (embedParsed.videos.length > 0) {
+          parsed = {
+            ...embedParsed,
+            title: embedParsed.title !== 'LinkedIn Post' ? embedParsed.title : parsed.title,
+            author: embedParsed.author || parsed.author,
+            posterUrl: embedParsed.posterUrl || parsed.posterUrl,
+          };
+        } else if (parsed.images.length === 0 && embedParsed.images.length > 0) {
+          parsed.images = embedParsed.images;
+        }
+      } catch {
+        // Proceed with whatever was parsed from the main page
+      }
+    }
+  }
+
+  if (parsed.videos.length > 0) {
+    await probeLinkedInVideoSizes(parsed.videos);
+    const variants: MediaVariant[] = parsed.videos.map((v, idx) => ({
+      id: `li-vid-${idx + 1}`,
+      label:
+        v.format === 'm3u8'
+          ? 'HLS Stream'
+          : v.quality !== 'HD'
+            ? `MP4 ${v.quality}`
+            : `MP4 Video ${idx + 1}`,
+      kind: 'video',
+      format: v.format,
+      quality: v.quality,
+      height: v.height > 0 ? v.height : undefined,
+      sizeBytes: v.sizeBytes,
+      hasAudio: true,
+      url: v.url,
+      requiresProxy: true,
+    }));
+
+    return {
+      id: `linkedin-${Date.now()}`,
+      sourceUrl: finalUrl,
+      platform: 'linkedin',
+      platformLabel: 'LinkedIn',
+      title: parsed.title,
+      author: parsed.author,
+      durationSeconds: parsed.durationSeconds,
+      resolvedVia: 'server',
+      items: [
+        {
+          id: `li-item-1`,
+          title: parsed.title,
+          kind: 'video',
+          previewUrl: variants[0].url,
+          thumbnailUrl: parsed.posterUrl,
+          variants,
+        },
+      ],
+    };
+  }
+
+  if (parsed.images.length > 0) {
+    const items: MediaItem[] = parsed.images.map((imgUrl, idx) => ({
+      id: `li-img-${idx + 1}`,
+      title:
+        parsed.images.length > 1
+          ? `${parsed.title} — Image ${idx + 1}`
+          : parsed.title,
+      kind: 'image',
+      previewUrl: imgUrl,
+      thumbnailUrl: imgUrl,
+      variants: [
+        {
+          id: `li-img-var-${idx + 1}`,
+          label: 'Original Image',
+          kind: 'image',
+          format: 'jpg',
+          quality: 'Original',
+          url: imgUrl,
+          requiresProxy: true,
+        },
+      ],
+    }));
+
+    return {
+      id: `linkedin-${Date.now()}`,
+      sourceUrl: finalUrl,
+      platform: 'linkedin',
+      platformLabel: 'LinkedIn',
+      title: parsed.title,
+      author: parsed.author,
+      resolvedVia: 'server',
+      items,
+    };
+  }
+
+  return null;
+}
+
 async function extractGenericWebPage(url: URL, platform: { id: PlatformId; label: string }): Promise<ResolvedMedia> {
   const { response, finalUrl } = await safeFetch(url.toString(), {
     headers: {
@@ -2801,6 +3244,11 @@ export async function extractMediaFromUrl(
   if (platform.id === 'vimeo') {
     const vimeo = await extractVimeo(validUrl);
     if (vimeo) return vimeo;
+  }
+
+  if (platform.id === 'linkedin') {
+    const linkedin = await extractLinkedIn(validUrl, cobaltApiUrl);
+    if (linkedin) return linkedin;
   }
 
   // 4. Universal webpage discovery (also handles Giphy, Tenor, Imgur, blogs, portfolios)
